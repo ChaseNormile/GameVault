@@ -1,186 +1,131 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import { Bookmark, Compass, Gamepad2, LayoutDashboard, LibraryBig, LogIn, LogOut, Settings, TrendingUp } from 'lucide-react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { api, ApiError, errorMessage, write } from './api';
+import { Editor, type EditorMode } from './Editor';
+import { AuthForm } from './pages/Auth';
+import { Discover, GameDetail } from './pages/Discover';
+import { Collection, CopyDetail, Wishlist } from './pages/Library';
+import type { Profile } from './types';
+import { Failure, Heading, Skeleton } from './ui';
 
-export type GameSearchResult = {
-  id: number;
-  name: string;
-  platforms: string[];
-  coverUrl: string | null;
-  firstReleaseDate: number | null;
-};
+const Dashboard = lazy(() => import('./pages/Dashboard').then((module) => ({ default: module.Dashboard })));
 
-type ConnectionStatus = 'checking' | 'connected' | 'disconnected';
-const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8080').replace(/\/$/, '');
-const statusMessages: Record<ConnectionStatus, string> = {
-  checking: 'Checking backend connection…',
-  connected: 'Backend connected',
-  disconnected: 'Backend disconnected. Check that the backend is running.',
-};
+const links = [
+  { to: '/', text: 'Dashboard', icon: LayoutDashboard }, { to: '/collection', text: 'My Collection', icon: LibraryBig },
+  { to: '/discover', text: 'Discover Games', icon: Compass }, { to: '/wishlist', text: 'Wishlist', icon: Bookmark },
+  { to: '/analytics', text: 'Analytics', icon: TrendingUp }, { to: '/settings', text: 'Settings', icon: Settings },
+];
 
-function isGameSearchResult(value: unknown): value is GameSearchResult {
-  if (typeof value !== 'object' || value === null) return false;
-  const game = value as Record<string, unknown>;
-  return typeof game.id === 'number'
-    && typeof game.name === 'string'
-    && Array.isArray(game.platforms)
-    && game.platforms.every((platform: unknown) => typeof platform === 'string')
-    && (game.coverUrl === null || typeof game.coverUrl === 'string')
-    && (game.firstReleaseDate === null || typeof game.firstReleaseDate === 'number');
-}
+function Workspace() {
+  const [profile, setProfile] = useState<Profile | null>();
+  const [sessionError, setSessionError] = useState('');
+  const [sessionRetry, setSessionRetry] = useState(0);
+  const [editor, setEditor] = useState<EditorMode>();
+  const [revision, setRevision] = useState(0);
+  const [toast, setToast] = useState('');
+  const [signingOut, setSigningOut] = useState(false);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const currentPath = location.pathname + location.search;
 
-function GameCover({ url }: { url: string | null }) {
-  const [failed, setFailed] = useState(false);
-  return url && !failed ? (
-    <img className="game-cover" src={url} alt="" loading="lazy" onError={() => setFailed(true)} />
-  ) : (
-    <div className="game-cover cover-placeholder">No cover available</div>
-  );
-}
-
-export default function App() {
-  const [status, setStatus] = useState<ConnectionStatus>('checking');
-  const [query, setQuery] = useState('');
-  const [pendingQuery, setPendingQuery] = useState<string | null>(null);
-  const [completedQuery, setCompletedQuery] = useState<string | null>(null);
-  const [results, setResults] = useState<GameSearchResult[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const activeSearch = useRef<{ query: string; controller: AbortController } | null>(null);
-
-  useEffect(() => () => {
-    activeSearch.current?.controller.abort();
-    activeSearch.current = null;
-  }, []);
-
-  async function searchGames(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const term = query.trim();
-    // The ref prevents duplicates even before React updates the button.
-    if (!term || activeSearch.current?.query === term) return;
-
-    activeSearch.current?.controller.abort();
-    const request = { query: term, controller: new AbortController() };
-    activeSearch.current = request;
-    setPendingQuery(term);
-    setCompletedQuery(null);
-    setResults([]);
-    setError(null);
-    const timeout = window.setTimeout(() => request.controller.abort(), 15000);
-
-    try {
-      const params = new URLSearchParams({ q: term });
-      const response = await fetch(`${apiBaseUrl}/api/games/search?${params}`, {
-        signal: request.controller.signal,
+  useEffect(() => {
+    const controller = new AbortController();
+    api<Profile>('/auth/me', { signal: controller.signal })
+      .then((user) => { if (!controller.signal.aborted) { setProfile(user); setSessionError(''); } })
+      .catch((failure: unknown) => {
+        if (controller.signal.aborted) return;
+        if (failure instanceof ApiError && failure.status === 401) { setProfile(null); setSessionError(''); }
+        else setSessionError(errorMessage(failure));
       });
-      if (!response.ok) {
-        throw new Error(response.status === 400
-          ? 'Enter a search of 1–200 characters without control characters.'
-          : 'Game search is temporarily unavailable. Please try again.');
-      }
-      const data: unknown = await response.json();
-      if (!Array.isArray(data) || !data.every(isGameSearchResult)) {
-        throw new Error('The server returned an unexpected response. Please try again.');
-      }
-      // An older response may already have arrived when its request is aborted.
-      if (activeSearch.current !== request) return;
-      setResults(data.slice(0, 10));
-      setCompletedQuery(term);
-    } catch (cause) {
-      if (activeSearch.current !== request) return;
-      setError(request.controller.signal.aborted
-        ? 'The search timed out. Please try again.'
-        : cause instanceof TypeError
-          ? 'Could not reach the backend. Check your connection and try again.'
-          : cause instanceof SyntaxError
-            ? 'The server returned an unexpected response. Please try again.'
-            : cause instanceof Error ? cause.message : 'Search failed. Please try again.');
+    function expire() { setProfile(null); setEditor(undefined); }
+    window.addEventListener('vault-session-expired', expire);
+    return () => { controller.abort(); window.removeEventListener('vault-session-expired', expire); };
+  }, [sessionRetry]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  function refresh(message: string) {
+    setRevision((value) => value + 1);
+    if (message) setToast(message);
+  }
+
+  function authenticate(user: Profile) {
+    setProfile(user);
+    setToast('');
+  }
+
+  function open(mode: EditorMode) {
+    setEditor(mode);
+    if (!profile) navigate('/login', { state: { from: currentPath } });
+  }
+
+  async function logout() {
+    setSigningOut(true);
+    try {
+      await write('/auth/logout', 'POST');
+      setProfile(null);
+      setEditor(undefined);
+      setToast('Signed out.');
+      navigate('/login', { replace: true });
+    } catch (failure) {
+      setToast(errorMessage(failure));
     } finally {
-      window.clearTimeout(timeout);
-      if (activeSearch.current === request) {
-        activeSearch.current = null;
-        setPendingQuery(null);
-      }
+      setSigningOut(false);
     }
   }
 
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 5000);
+  function protect(content: ReactNode) {
+    if (profile) return content;
+    if (sessionError) return <Failure message={sessionError} retry={() => setSessionRetry((value) => value + 1)} />;
+    if (profile === undefined) return <Skeleton />;
+    return <Navigate to="/login" state={{ from: currentPath }} replace />;
+  }
 
-    async function checkHealth() {
-      try {
-        const response = await fetch(`${apiBaseUrl}/api/health`, {
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error('Health request failed');
-        const data: unknown = await response.json();
-        if (typeof data !== 'object' || data === null || !('status' in data) || data.status !== 'ok') {
-          throw new Error('Unexpected health response');
-        }
-        if (active) setStatus('connected');
-      } catch {
-        if (active) setStatus('disconnected');
-      } finally {
-        window.clearTimeout(timeout);
-      }
-    }
+  const authPage = ['/login', '/register'].includes(location.pathname);
+  const libraryProps = { revision, open, refresh };
 
-    void checkHealth();
-    return () => {
-      active = false;
-      window.clearTimeout(timeout);
-      controller.abort();
-    };
-  }, []);
-
-  return (
-    <main>
-      <h1>GameVault</h1>
-      <p>Your video game collection starts here.</p>
-      <p role="status" className={`connection ${status}`}>{statusMessages[status]}</p>
-
-      <section aria-labelledby="search-heading">
-        <h2 id="search-heading">Find a game</h2>
-        <form className="search-form" onSubmit={searchGames}>
-          <label htmlFor="game-search">Game title</label>
-          <div className="search-controls">
-            <input
-              id="game-search"
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Try Skyrim"
-              maxLength={200}
-              required
-            />
-            <button type="submit" disabled={!query.trim() || pendingQuery === query.trim()}>
-              {pendingQuery === query.trim() ? 'Searching…' : 'Search'}
-            </button>
-          </div>
-        </form>
-
-        <p role="status">
-          {pendingQuery !== null ? `Searching for “${pendingQuery}”…`
-            : completedQuery !== null
-              ? results.length === 0
-                ? `No games found for “${completedQuery}”. Try another title.`
-                : `${results.length} ${results.length === 1 ? 'result' : 'results'} for “${completedQuery}”.`
-              : !error ? 'Search for a title to discover games.' : ''}
-        </p>
-        {error && <p role="alert" className="search-error">{error}</p>}
-
-        <ul className="game-grid" aria-label="Search results" aria-busy={pendingQuery !== null}>
-          {results.map((game) => (
-            <li className="game-card" key={game.id}>
-              <GameCover key={game.coverUrl} url={game.coverUrl} />
-              <div className="game-details">
-                <h3>{game.name}</h3>
-                <p>{game.platforms.length > 0 ? game.platforms.join(', ') : 'Platforms unavailable'}</p>
-              </div>
-            </li>
-          ))}
-        </ul>
-      </section>
+  return <div className={authPage ? 'shell auth-shell' : 'shell'}>
+    <a className="skip-link" href="#main">Skip to content</a>
+    <aside className="sidebar">
+      <Link to={profile ? '/' : '/discover'} className="brand"><span className="brand-icon"><Gamepad2 size={22} /></span><span>Game<span>Vault</span></span></Link>
+      <nav className="main-nav" aria-label="Main navigation">
+        {links.map(({ to, text, icon: Icon }) => <NavLink key={to} to={to} end={to === '/'}>
+          <Icon size={19} aria-hidden="true" /><span>{text}</span>
+        </NavLink>)}
+      </nav>
+      <div className="account-nav">
+        {profile ? <><span className="avatar" aria-hidden="true">{profile.email.charAt(0).toUpperCase()}</span><span className="ellipsis" title={profile.email}>{profile.email}</span>
+          <button className="icon-button" aria-label="Sign out" disabled={signingOut} onClick={() => void logout()}><LogOut size={18} /></button></>
+          : <Link to="/login" state={{ from: currentPath }}><LogIn size={18} /> Sign in</Link>}
+      </div>
+    </aside>
+    <main id="main" className="workspace" tabIndex={-1}>
+      <Suspense fallback={<Skeleton />}><Routes>
+        <Route path="/" element={protect(<Dashboard revision={revision} refresh={() => refresh('')} add={() => open({ kind: 'copy' })} />)} />
+        <Route path="/collection" element={protect(<Collection {...libraryProps} />)} />
+        <Route path="/collection/:id" element={protect(<CopyDetail {...libraryProps} />)} />
+        <Route path="/discover" element={<Discover open={open} />} />
+        <Route path="/discover/:id" element={<GameDetail open={open} />} />
+        <Route path="/wishlist" element={protect(<Wishlist {...libraryProps} />)} />
+        <Route path="/analytics" element={protect(<Dashboard analytics revision={revision} refresh={() => refresh('')} add={() => open({ kind: 'copy' })} />)} />
+        <Route path="/settings" element={protect(<><Heading title="Settings" description="Manage your GameVault session." />
+          <section className="panel settings"><h2>Account</h2><p>{profile?.email}</p><button className="secondary" disabled={signingOut} onClick={() => void logout()}><LogOut size={17} /> Sign out</button></section></>)} />
+        <Route path="/login" element={<AuthForm key="login" register={false} authenticate={authenticate} />} />
+        <Route path="/register" element={<AuthForm key="register" register authenticate={authenticate} />} />
+        <Route path="*" element={<Heading title="Page not found" description="This page does not exist." actions={<Link className="primary" to="/">Go to dashboard</Link>} />} />
+      </Routes></Suspense>
     </main>
-  );
+    {editor && profile && !authPage && <Editor mode={editor} close={() => setEditor(undefined)}
+      saved={(message) => { setEditor(undefined); refresh(message); }} />}
+    {toast && <div className="toast" role="status">{toast}</div>}
+  </div>;
+}
+
+export default function App() {
+  return <BrowserRouter><Workspace /></BrowserRouter>;
 }

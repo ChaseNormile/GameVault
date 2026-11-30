@@ -89,10 +89,30 @@ class GameSearchIntegrationTest {
     void escapesQuerySyntaxAndKeepsTheFixedFieldsAndLimit() throws Exception {
         expectToken("token", 3600);
         server.expect(requestTo("https://api.igdb.com/v4/games"))
-                .andExpect(MockRestRequestMatchers.content().string("fields id,name,platforms.name,cover.url,first_release_date; limit 10; search \"x\\\\\\\"; limit 500;\\\"\";"))
+                .andExpect(MockRestRequestMatchers.content().string("fields id,name,platforms.name,cover.url,first_release_date,genres.name,summary; limit 10; search \"x\\\\\\\"; limit 500;\\\"\";"))
                 .andRespond(withSuccess("[]", MediaType.APPLICATION_JSON));
         mvc.perform(get("/api/games/search").param("q", "  x\\\"; limit 500;\"  "))
                 .andExpect(status().isOk()).andExpect(content().json("[]"));
+        server.verify();
+    }
+
+    @Test
+    void paginatesCachesAndReusesResultsForGameDetails() throws Exception {
+        expectToken("cached", 3600);
+        server.expect(requestTo("https://api.igdb.com/v4/games"))
+                .andExpect(MockRestRequestMatchers.content().string(
+                        "fields id,name,platforms.name,cover.url,first_release_date,genres.name,summary; limit 10; search \"Game\"; offset 10;"))
+                .andRespond(withSuccess("""
+                        [{"id":44,"name":"Game","genres":[{"name":"RPG"}],"summary":"A game."}]
+                        """, MediaType.APPLICATION_JSON));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(get("/api/games/search").param("q", "Game").param("page", "1"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$[0].genres[0]").value("RPG"));
+        }
+        mvc.perform(get("/api/games/44"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.summary").value("A game."));
+        mvc.perform(get("/api/games/search").param("q", "Game").param("page", "-1"))
+                .andExpect(status().isBadRequest());
         server.verify();
     }
 
